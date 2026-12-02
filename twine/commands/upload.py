@@ -15,6 +15,7 @@
 # limitations under the License.
 import argparse
 import logging
+import os
 from typing import Dict, List, cast
 
 import requests
@@ -23,6 +24,8 @@ from rich import print
 from twine import commands
 from twine import exceptions
 from twine import package as package_file
+from twine import receipt
+from twine import repository as repository_module
 from twine import settings
 from twine import utils
 
@@ -108,6 +111,117 @@ def _make_package(
     return package
 
 
+def _verify_upload(
+    repository: repository_module.Repository,
+    package: package_file.PackageFile,
+) -> bool:
+    """Return whether the repository confirms ``package``, logging problems."""
+    try:
+        return repository.verify_package_integrity(package)
+    except exceptions.InvalidDistribution as err:
+        logger.error(str(err))
+        return False
+
+
+def _upload_with_receipt(
+    receipt_file: receipt.Receipt,
+    packages: List[package_file.PackageFile],
+    repository: repository_module.Repository,
+) -> List[package_file.PackageFile]:
+    """Upload packages, recording and confirming each in a verified receipt.
+
+    Each package is checked against the repository before anything is sent.
+    A package that the repository already confirms is recorded as ``verified``
+    and is not uploaded again.  Otherwise, the attempt is persisted as
+    ``attempted`` *before* the upload request is issued, so that a crash mid-
+    request leaves a trace.  The repository is then queried again -- regardless
+    of whether the upload returned a response or raised -- and only packages it
+    confirms become ``verified``.
+
+    :raises twine.exceptions.InvalidDistribution:
+        A package could not be confirmed before exiting.
+    """
+    path = receipt_file.path
+
+    uploaded_packages = []
+    failed = []
+
+    def confirm(package: package_file.PackageFile, message: str) -> bool:
+        """Record ``package`` as verified, or remember that it failed."""
+        if _verify_upload(repository, package):
+            receipt_file.mark_verified(package)
+            logger.info(f"{message}: {package.basefilename}")
+            uploaded_packages.append(package)
+            return True
+
+        logger.error(
+            f"{package.basefilename} was not confirmed by the repository; {message}"
+        )
+        failed.append(package)
+        return False
+
+    for package in packages:
+        filename = package.basefilename
+        state = receipt_file.state(package)
+
+        if state == receipt.STATE_VERIFIED:
+            # A previous run already saw the repository confirm this file; it is
+            # never downgraded, even if the repository cannot confirm it now.
+            confirm(package, "already verified in the receipt")
+            continue
+
+        if state == receipt.STATE_ATTEMPTED:
+            # This package is already recorded (possibly by another process).
+            # Never send it again: only the repository can promote it.
+            confirm(package, "already recorded as attempted; not sending it")
+            continue
+
+        # No record yet: confirm first, then claim and upload exactly once.
+        if _verify_upload(repository, package):
+            receipt_file.mark_verified(package)
+            logger.info(f"Already present on the repository: {filename}")
+            uploaded_packages.append(package)
+            continue
+
+        if not receipt_file.claim(package):
+            # Another process recorded this package between our read and our
+            # claim; leave the upload to it.
+            confirm(package, "claimed for upload by another process")
+            continue
+
+        try:
+            resp = repository.upload(package, single_attempt=True)
+        except Exception as err:
+            logger.error(f"Upload of {filename} failed: {err}")
+            confirm(package, "the upload request failed")
+            continue
+
+        logger.info(f"Response from {resp.url}:\n{resp.status_code} {resp.reason}")
+        if resp.text:
+            logger.info(resp.text)
+
+        if resp.is_redirect:
+            # A redirect does not prove the file was not stored: confirm it,
+            # then abort before touching any other distribution.
+            confirm(package, "the upload response was a redirect")
+            raise exceptions.RedirectDetected.from_args(
+                repository.url, utils.sanitize_url(resp.headers["location"])
+            )
+
+        # Re-check regardless of the response status: an error response does
+        # not prove that the file was not stored.
+        if not confirm(package, "the upload response did not confirm it"):
+            logger.warning(f"{filename} was not confirmed; keeping it as attempted")
+
+    if failed:
+        names = ", ".join(p.basefilename for p in failed)
+        raise exceptions.InvalidDistribution(
+            f"Upload receipt {path}: the repository did not confirm {names}"
+        )
+
+    return uploaded_packages
+
+
 def upload(upload_settings: settings.Settings, dists: List[str]) -> None:
     """Upload one or more distributions to a repository, and display the progress.
 
@@ -149,6 +263,28 @@ def upload(upload_settings: settings.Settings, dists: List[str]) -> None:
     # Determine if the user has passed in pre-signed distributions or any attestations.
     uploads, signatures, attestations_by_dist = commands._split_inputs(dists)
 
+    receipt_file = None
+    if upload_settings.verified_receipt is not None:
+        # Validate everything that can be known locally before the first
+        # network request: incompatible options, input duplicates, and the
+        # receipt's contents (including its recorded repository).
+        upload_settings.check_verified_receipt_options()
+
+        basenames = [os.path.basename(filename) for filename in uploads]
+        duplicates = sorted({name for name in basenames if basenames.count(name) > 1})
+        if duplicates:
+            raise exceptions.InvalidDistribution(
+                "--verified-receipt requires distinct distribution files; "
+                f"duplicate basenames: {', '.join(duplicates)}"
+            )
+
+        if signatures or any(attestations_by_dist.values()):
+            raise exceptions.InvalidDistribution(
+                "--verified-receipt does not support signature or attestation files"
+            )
+
+        receipt_file = receipt.Receipt(upload_settings.verified_receipt, repository_url)
+
     print(f"Uploading distributions to {utils.sanitize_url(repository_url)}")
 
     packages_to_upload = [
@@ -178,6 +314,11 @@ def upload(upload_settings: settings.Settings, dists: List[str]) -> None:
                 "information"
             )
 
+    if receipt_file is not None:
+        # Check the receipt's identities against the packages before creating
+        # the repository (which may prompt for credentials).
+        receipt_file.validate_packages(packages_to_upload)
+
     repository = upload_settings.create_repository()
     uploaded_packages = []
 
@@ -186,6 +327,21 @@ def upload(upload_settings: settings.Settings, dists: List[str]) -> None:
             "Cannot upload signed files by themselves, must upload with a "
             "corresponding distribution file."
         )
+
+    if receipt_file is not None:
+        try:
+            uploaded_packages = _upload_with_receipt(
+                receipt_file, packages_to_upload, repository
+            )
+        finally:
+            repository.close()
+
+        release_urls = repository.release_urls(uploaded_packages)
+        if release_urls:
+            print("\n[green]View at:")
+            for url in release_urls:
+                print(url)
+        return
 
     for package in packages_to_upload:
         skip_message = (

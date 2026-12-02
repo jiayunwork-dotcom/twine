@@ -55,6 +55,7 @@ class Settings:
         comment: Optional[str] = None,
         config_file: str = utils.DEFAULT_CONFIG_FILE,
         skip_existing: bool = False,
+        verified_receipt: Optional[str] = None,
         cacert: Optional[str] = None,
         client_cert: Optional[str] = None,
         repository_name: str = "pypi",
@@ -90,6 +91,9 @@ class Settings:
             Specify whether twine should continue uploading files if one
             of them already exists. This primarily supports PyPI. Other
             package indexes may not be supported.
+        :param verified_receipt:
+            The path to a local JSON receipt used to make uploads resumable.
+            Only supported when uploading to the default PyPI URL.
         :param cacert:
             The path to the bundle of certificates used to verify the TLS
             connection to the package index.
@@ -113,6 +117,7 @@ class Settings:
         self.verbose = verbose
         self.disable_progress_bar = disable_progress_bar
         self.skip_existing = skip_existing
+        self.verified_receipt = verified_receipt
         self._handle_repository_options(
             repository_name=repository_name,
             repository_url=repository_url,
@@ -249,6 +254,15 @@ class Settings:
             "support this.)",
         )
         parser.add_argument(
+            "--verified-receipt",
+            metavar="PATH",
+            default=None,
+            help="Path to a local JSON receipt used to make uploads to the "
+            "default PyPI URL resumable. Distributions are skipped only once "
+            "the repository confirms them. Incompatible with --skip-existing, "
+            "--sign, and --attestations.",
+        )
+        parser.add_argument(
             "--cert",
             action=utils.EnvironmentDefault,
             env="TWINE_CERT",
@@ -326,6 +340,36 @@ class Settings:
         ):
             raise exceptions.UploadToDeprecatedPyPIDetected.from_args(
                 repository_url, utils.DEFAULT_REPOSITORY, utils.TEST_REPOSITORY
+            )
+
+    def check_verified_receipt_options(self) -> None:
+        """Validate the options used together with ``--verified-receipt``.
+
+        :raises twine.exceptions.InvalidDistribution:
+            The flag is combined with an incompatible option, or the
+            repository is not the default PyPI URL.
+        """
+        if self.verified_receipt is None:
+            return
+
+        incompatible = []
+        if self.skip_existing:
+            incompatible.append("--skip-existing")
+        if self.sign:
+            incompatible.append("--sign")
+        if self.attestations:
+            incompatible.append("--attestations")
+        if incompatible:
+            raise exceptions.InvalidDistribution(
+                "--verified-receipt cannot be combined with "
+                f"{', '.join(incompatible)}"
+            )
+
+        repository_url = cast(str, self.repository_config["repository"])
+        if repository_url != utils.DEFAULT_REPOSITORY:
+            raise exceptions.InvalidDistribution(
+                "--verified-receipt only supports the default PyPI repository "
+                f"({utils.DEFAULT_REPOSITORY}), not {repository_url}"
             )
 
     def create_repository(self) -> repository.Repository:

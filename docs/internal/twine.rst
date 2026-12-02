@@ -11,6 +11,7 @@ twine package
    twine.cli
    twine.exceptions
    twine.package
+   twine.receipt
    twine.repository
    twine.settings
    twine.utils

@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import json
 import logging
 from contextlib import contextmanager
 
@@ -18,6 +19,7 @@ import pretend
 import pytest
 import requests
 
+from twine import exceptions
 from twine import package
 from twine import repository
 from twine import utils
@@ -192,6 +194,200 @@ def test_package_is_registered(default_repo):
     )
 
     assert default_repo.register(package)
+
+
+def json_response(payload, status_code=200):
+    resp = response_with(status_code=status_code)
+    resp._content = json.dumps(payload).encode()
+    resp._content_consumed = True
+    resp.reason = "OK" if status_code == 200 else "Not Found"
+    return resp
+
+
+def release_file(filename, sha256):
+    return {"filename": filename, "digests": {"sha256": sha256}}
+
+
+def verify_package(basefilename="fake.whl", version="0.1", sha256="a" * 64):
+    return pretend.stub(
+        safe_name="fake",
+        version=version,
+        basefilename=basefilename,
+        sha2_digest=sha256,
+    )
+
+
+def test_verify_package_integrity_matching_digest(default_repo):
+    """Return True when the release lists the file with the local digest."""
+    default_repo.session = pretend.stub(
+        get=lambda url, headers: json_response(
+            {"releases": {"0.1": [release_file("fake.whl", "a" * 64)]}}
+        )
+    )
+
+    assert default_repo.verify_package_integrity(verify_package()) is True
+
+
+def test_verify_package_integrity_404(default_repo):
+    """Return False when the project is not found."""
+    default_repo.session = pretend.stub(
+        get=lambda url, headers: response_with(status_code=404)
+    )
+
+    assert default_repo.verify_package_integrity(verify_package()) is False
+
+
+def test_verify_package_integrity_file_not_listed(default_repo):
+    """Return False when the release lists other files only."""
+    default_repo.session = pretend.stub(
+        get=lambda url, headers: json_response(
+            {"releases": {"0.1": [release_file("other.whl", "a" * 64)]}}
+        )
+    )
+
+    assert default_repo.verify_package_integrity(verify_package()) is False
+
+
+def test_verify_package_integrity_version_not_listed(default_repo):
+    """Return False when the version is absent from the releases."""
+    default_repo.session = pretend.stub(
+        get=lambda url, headers: json_response(
+            {"releases": {"0.2": [release_file("fake.whl", "a" * 64)]}}
+        )
+    )
+
+    assert default_repo.verify_package_integrity(verify_package()) is False
+
+
+def test_verify_package_integrity_digest_differs(default_repo):
+    """Raise when the listed digest does not match the local file."""
+    default_repo.session = pretend.stub(
+        get=lambda url, headers: json_response(
+            {"releases": {"0.1": [release_file("fake.whl", "b" * 64)]}}
+        )
+    )
+
+    with pytest.raises(exceptions.InvalidDistribution):
+        default_repo.verify_package_integrity(verify_package())
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        pytest.param(json_response({"releases": None}), id="no_releases"),
+        pytest.param(json_response({"releases": {"0.1": "not-a-list"}}), id="bad_list"),
+        pytest.param(
+            json_response({"releases": {"0.1": ["not-an-object"]}}), id="bad_entry"
+        ),
+        pytest.param(
+            json_response({"releases": {"0.1": [{"filename": "fake.whl"}]}}),
+            id="no_digests",
+        ),
+        pytest.param(
+            json_response(
+                {"releases": {"0.1": [release_file("fake.whl", "a" * 64)] * 2}}
+            ),
+            id="ambiguous",
+        ),
+    ],
+)
+def test_verify_package_integrity_unusable_response(default_repo, response):
+    """Raise when the repository response cannot be interpreted."""
+    default_repo.session = pretend.stub(get=lambda url, headers: response)
+
+    with pytest.raises(exceptions.InvalidDistribution):
+        default_repo.verify_package_integrity(verify_package())
+
+
+@pytest.mark.parametrize(
+    "status_code, payload",
+    [
+        (500, {}),
+        (200, None),
+    ],
+)
+def test_verify_package_integrity_other_errors(default_repo, status_code, payload):
+    """Raise when the request fails or returns unparsable data."""
+    if payload is None:
+        resp = response_with(status_code=200)
+        resp._content = b"not json"
+        resp._content_consumed = True
+    else:
+        resp = response_with(status_code=status_code)
+        resp._content = b"{}"
+        resp._content_consumed = True
+
+    default_repo.session = pretend.stub(get=lambda url, headers: resp)
+
+    with pytest.raises(exceptions.InvalidDistribution):
+        default_repo.verify_package_integrity(verify_package())
+
+
+def test_verify_package_integrity_does_not_use_cache(default_repo):
+    """Each call requests the releases JSON afresh."""
+    default_repo._releases_json_data = {
+        "fake": {"0.1": [release_file("fake.whl", "a" * 64)]}
+    }
+    calls = []
+
+    def get(url, headers):
+        calls.append(url)
+        return json_response({"releases": {"0.1": []}})
+
+    default_repo.session = pretend.stub(get=get)
+
+    assert default_repo.verify_package_integrity(verify_package()) is False
+    assert calls == ["https://pypi.python.org/pypi/fake/json"]
+
+
+@pytest.mark.parametrize("single_attempt", [False, True])
+def test_upload_error_status_is_returned(tmp_path, default_repo, single_attempt):
+    """A non-OK, non-5xx response is returned as-is."""
+    default_repo.session = pretend.stub(
+        post=lambda url, data, allow_redirects, headers: response_with(status_code=400)
+    )
+    default_repo.disable_progress_bar = True
+
+    fakefile = tmp_path / "fake.whl"
+    fakefile.write_text(".")
+    package = pretend.stub(
+        safe_name="fake",
+        metadata=pretend.stub(version="2.12.0"),
+        basefilename="fake.whl",
+        filename=str(fakefile),
+        metadata_dictionary=lambda: {"name": "fake"},
+    )
+
+    resp = default_repo.upload(package, single_attempt=single_attempt)
+
+    assert resp.status_code == 400
+
+
+def test_upload_single_attempt_sends_one_request(tmp_path, default_repo):
+    """With single_attempt=True, a 5xx is not retried."""
+    calls = []
+
+    def post(url, data, allow_redirects, headers):
+        calls.append(url)
+        return response_with(status_code=500, reason="Internal server error")
+
+    default_repo.session = pretend.stub(post=post)
+    default_repo.disable_progress_bar = True
+
+    fakefile = tmp_path / "fake.whl"
+    fakefile.write_text(".")
+    package = pretend.stub(
+        safe_name="fake",
+        metadata=pretend.stub(version="2.12.0"),
+        basefilename="fake.whl",
+        filename=str(fakefile),
+        metadata_dictionary=lambda: {"name": "fake"},
+    )
+
+    resp = default_repo.upload(package, single_attempt=True)
+
+    assert len(calls) == 1
+    assert resp.status_code == 500
 
 
 @pytest.mark.parametrize("disable_progress_bar", [True, False])

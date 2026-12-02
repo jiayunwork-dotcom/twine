@@ -1,0 +1,4 @@
+Add ``twine upload --verified-receipt PATH`` to make uploads to the default
+PyPI URL resumable: distributions are recorded as attempted before being sent,
+then marked verified only after the index confirms them, so a later run can
+skip files that are already present without re-sending them.

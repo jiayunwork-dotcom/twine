@@ -105,6 +105,60 @@ Using Twine
 More documentation on using Twine to upload packages to PyPI is in
 the `Python Packaging User Guide`_.
 
+Resumable Uploads with a Verified Receipt
+-----------------------------------------
+
+If an upload is interrupted -- for example by a dropped connection or a crashed
+CI job -- it is not always obvious which distributions actually made it to the
+index. When uploading to the default PyPI URL, ``--verified-receipt PATH``
+records the outcome of each distribution in a local JSON file, so a later run
+can resume without guessing:
+
+.. code-block:: bash
+
+   twine upload --verified-receipt receipt.json dist/*
+
+The receipt is created if it does not exist and can be reused across runs. It
+lists the upload repository and, for every distribution, the name, version,
+SHA-256 digest, and state:
+
+.. code-block:: json
+
+   {
+     "repository": "https://upload.pypi.org/legacy/",
+     "entries": {
+       "example-1.0-py3-none-any.whl": {
+         "name": "example",
+         "version": "1.0",
+         "sha256": "4f1c… (64 hex digits)",
+         "state": "verified"
+       }
+     }
+   }
+
+Entries are keyed by the distribution's basename. ``state`` is ``attempted``
+while an upload may be in flight, and ``verified`` once the index has confirmed
+that the file is present with the expected digest. New distributions are
+appended to an existing receipt; reusing a key for a different file, noting
+the same input file twice, or using the receipt with a different repository or
+a malformed document is rejected before anything is sent.
+
+For each distribution, Twine first asks the index to confirm it. A confirmed
+file is marked ``verified`` and is not uploaded again. Otherwise the attempt is
+written as ``attempted`` *before* a single upload request is sent; after that
+request -- whether it succeeds, fails, or raises -- Twine asks the index again
+and only marks the file ``verified`` if the index confirms it. A distribution
+that stays unconfirmed, or whose receipt entry cannot be found on the index,
+makes the command exit with a non-zero status while keeping the ``attempted``
+entry for the next run (which will check the index again but will not re-send
+the file).
+
+The receipt is safe to share between concurrent uploads: updates are serialized
+with a lock file next to the receipt, and each distribution is claimed by at
+most one process. It is only supported with the default PyPI repository and
+cannot be combined with ``--skip-existing``, ``--sign``, ``--attestations``, or
+signature/attestation attachments.
+
 Commands
 --------
 

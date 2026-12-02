@@ -19,6 +19,7 @@ import requests_toolbelt
 import rich.progress
 from rich import print
 
+from twine import exceptions
 from twine import package as package_file
 from twine.utils import make_requests_session
 
@@ -158,8 +159,24 @@ class Repository:
         return resp
 
     def upload(
-        self, package: package_file.PackageFile, max_redirects: int = 5
+        self,
+        package: package_file.PackageFile,
+        max_redirects: int = 5,
+        single_attempt: bool = False,
     ) -> requests.Response:
+        """Upload a package to the repository.
+
+        :param package:
+            The package file to upload.
+        :param max_redirects:
+            The number of times a 5xx response is retried.
+        :param single_attempt:
+            If ``True``, issue the upload request exactly once and return its
+            response (or raise its exception) without any retry logic.
+        """
+        if single_attempt:
+            return self._upload(package)
+
         number_of_redirects = 0
         while number_of_redirects < max_redirects:
             resp = self._upload(package)
@@ -223,7 +240,96 @@ class Repository:
             for package in packages
         }
 
-    def verify_package_integrity(self, package: package_file.PackageFile) -> None:
-        # TODO(sigmavirus24): Add a way for users to download the package and
-        # check its hash against what it has locally.
-        pass
+    def verify_package_integrity(self, package: package_file.PackageFile) -> bool:
+        """Check whether ``package`` is present on the repository intact.
+
+        The project's releases JSON is requested from the index on every call;
+        no cached response is reused.  The distribution is identified by its
+        version and filename within the release list.
+
+        :param package:
+            The package file whose presence and digest are to be checked.
+
+        :return:
+            ``True`` if exactly one matching file is listed for the release and
+            its ``digests.sha256`` equals the local file's SHA-256 digest,
+            ``False`` if the project is not found (404) or the release does not
+            list a file with this version and filename.
+
+        :raises twine.exceptions.InvalidDistribution:
+            If the repository response cannot be interpreted, if more than one
+            file matches, or if the recorded digest differs from the local
+            file's digest.
+        """
+        safe_name = package.safe_name
+        url = f"{LEGACY_PYPI}pypi/{safe_name}/json"
+        headers = {"Accept": "application/json"}
+        response = self.session.get(url, headers=headers)
+
+        if response.status_code == 404:
+            return False
+        if response.status_code != 200:
+            raise exceptions.InvalidDistribution(
+                f"Unable to verify {package.basefilename}: the repository "
+                f"responded with {response.status_code} {response.reason}"
+            )
+
+        try:
+            payload = response.json()
+        except ValueError as err:
+            raise exceptions.InvalidDistribution(
+                f"Unable to verify {package.basefilename}: invalid JSON from "
+                f"the repository ({err})"
+            )
+
+        releases = payload.get("releases") if isinstance(payload, dict) else None
+        if not isinstance(releases, dict):
+            raise exceptions.InvalidDistribution(
+                f"Unable to verify {package.basefilename}: the repository "
+                "response has no releases object"
+            )
+
+        files = releases.get(package.version)
+        if files is None:
+            return False
+        if not isinstance(files, list):
+            raise exceptions.InvalidDistribution(
+                f"Unable to verify {package.basefilename}: the release "
+                f"{package.version!r} is not a list of files"
+            )
+
+        matches: List[Dict[str, Any]] = []
+        for entry in files:
+            if not isinstance(entry, dict):
+                raise exceptions.InvalidDistribution(
+                    f"Unable to verify {package.basefilename}: the release "
+                    "contains a malformed file record"
+                )
+            if entry.get("filename") == package.basefilename:
+                matches.append(entry)
+
+        if not matches:
+            return False
+        if len(matches) > 1:
+            raise exceptions.InvalidDistribution(
+                f"Unable to verify {package.basefilename}: the release lists "
+                f"the file {len(matches)} times"
+            )
+
+        digests = matches[0].get("digests")
+        sha256 = digests.get("sha256") if isinstance(digests, dict) else None
+        if not isinstance(sha256, str) or not sha256:
+            raise exceptions.InvalidDistribution(
+                f"Unable to verify {package.basefilename}: the release record "
+                "has no SHA-256 digest"
+            )
+
+        expected = package.sha2_digest
+        if not isinstance(expected, str) or sha256.lower() != expected.lower():
+            raise exceptions.InvalidDistribution(
+                f"Unable to verify {package.basefilename}: the repository "
+                f"lists SHA-256 {sha256!r}, but the local file's digest is "
+                f"{expected!r}"
+            )
+
+        return True
