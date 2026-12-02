@@ -1,0 +1,7 @@
+Add ``twine upload --trusted-token-max-age SECONDS`` (and the matching
+``Settings(trusted_token_max_age=...)`` option) to exchange a new
+trusted-publishing token before each upload once the current one is that many
+seconds old (1 to 900), so a long batch of distributions no longer fails when
+the token obtained before the first upload expires. Uploads and their retries
+each use a valid token, a 401 revokes only the token that request used, and
+concurrent uploads share a single exchange.

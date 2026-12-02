@@ -11,8 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import logging
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 import requests
 import requests_toolbelt
@@ -21,6 +22,7 @@ from rich import print
 
 from twine import exceptions
 from twine import package as package_file
+from twine import trusted_publishing
 from twine.utils import make_requests_session
 
 LEGACY_PYPI = "https://pypi.python.org/"
@@ -40,6 +42,7 @@ class Repository:
         username: Optional[str],
         password: Optional[str],
         disable_progress_bar: bool = False,
+        trusted_tokens: Optional[trusted_publishing.TokenSource] = None,
     ) -> None:
         self.url = repository_url
 
@@ -52,6 +55,10 @@ class Repository:
         )
         logger.info(f"username: {username if username else '<empty>'}")
         logger.info(f"password: <{'hidden' if password else 'empty'}>")
+
+        # When set, every upload is authenticated with a freshly checked
+        # trusted-publishing token instead of the session's static credentials.
+        self.trusted_tokens = trusted_tokens
 
         # Working around https://github.com/python/typing/issues/182
         self._releases_json_data: Dict[str, Dict[str, Any]] = {}
@@ -91,6 +98,25 @@ class Repository:
     def set_client_certificate(self, clientcert: Optional[str]) -> None:
         if clientcert:
             self.session.cert = clientcert
+
+    @contextlib.contextmanager
+    def _anonymous(self) -> Iterator[None]:
+        """Send the wrapped read-only queries without credentials.
+
+        When trusted-publishing tokens are refreshed, uploads authenticate each
+        request with their own token; the queries used to skip or verify
+        distributions are sent anonymously instead.
+        """
+        if self.trusted_tokens is None:
+            yield
+            return
+
+        auth = self.session.auth
+        self.session.auth = None
+        try:
+            yield
+        finally:
+            self.session.auth = auth
 
     def register(self, package: package_file.PackageFile) -> requests.Response:
         print(f"Registering {package.basefilename}")
@@ -149,12 +175,30 @@ class Repository:
                     ),
                 )
 
-                resp = self.session.post(
-                    self.url,
-                    data=monitor,
-                    allow_redirects=False,
-                    headers={"Content-Type": monitor.content_type},
-                )
+                if self.trusted_tokens is None:
+                    resp = self.session.post(
+                        self.url,
+                        data=monitor,
+                        allow_redirects=False,
+                        headers={"Content-Type": monitor.content_type},
+                    )
+                else:
+                    # A fresh generation is checked (and minted if needed)
+                    # before every request is handed to the transport, so a
+                    # retry never reuses an expired token.
+                    generation = self.trusted_tokens.acquire()
+                    resp = self.session.post(
+                        self.url,
+                        data=monitor,
+                        allow_redirects=False,
+                        headers={"Content-Type": monitor.content_type},
+                        auth=("__token__", generation.token),
+                    )
+                    if resp.status_code == 401:
+                        # Only the generation used by this request is revoked;
+                        # a concurrent request already using it still finishes,
+                        # and a 401 does not trigger a resend here.
+                        self.trusted_tokens.invalidate(generation)
 
         return resp
 
@@ -212,7 +256,8 @@ class Repository:
         if releases is None:
             url = f"{LEGACY_PYPI}pypi/{safe_name}/json"
             headers = {"Accept": "application/json"}
-            response = self.session.get(url, headers=headers)
+            with self._anonymous():
+                response = self.session.get(url, headers=headers)
             if response.status_code == 200:
                 releases = response.json()["releases"]
             else:
@@ -264,7 +309,8 @@ class Repository:
         safe_name = package.safe_name
         url = f"{LEGACY_PYPI}pypi/{safe_name}/json"
         headers = {"Accept": "application/json"}
-        response = self.session.get(url, headers=headers)
+        with self._anonymous():
+            response = self.session.get(url, headers=headers)
 
         if response.status_code == 404:
             return False

@@ -159,6 +159,39 @@ most one process. It is only supported with the default PyPI repository and
 cannot be combined with ``--skip-existing``, ``--sign``, ``--attestations``, or
 signature/attestation attachments.
 
+Refreshing Trusted-Publishing Tokens
+------------------------------------
+
+When Twine authenticates with `Trusted Publishing`_, the token it exchanges
+from the CI platform's OIDC credential is short-lived. A CI job that uploads a
+large batch of distributions can outlive the token obtained before the first
+upload. ``--trusted-token-max-age SECONDS`` makes Twine exchange a new token
+once the current one is older than ``SECONDS`` (an integer from 1 to 900) on a
+monotonic clock:
+
+.. code-block:: bash
+
+   twine upload --trusted-token-max-age 600 dist/*
+
+Every upload request -- including the retries Twine makes after a 5xx
+response -- checks the token first and uses a valid one. The option is only
+valid for the default PyPI and TestPyPI upload URLs, with an empty username or
+``__token__``, and with no password set on the command line, in the
+environment, or in the configuration file; anything else is rejected with an
+``InvalidConfiguration`` error before a request is made. When the credential
+cannot be obtained or exchanged, Twine fails with ``TrustedPublishingFailure``
+instead of falling back to the keyring or prompting for a password.
+
+A ``401`` response revokes only the token used by that request, so an older
+request that is rejected after a newer token has been minted does not
+invalidate the newer one. Requests that are already waiting for a token share
+a single exchange, and each ``Settings`` object owns one exchange state, so
+separate settings never share tokens. While refreshing is enabled, the
+read-only queries used by ``--skip-existing`` and ``--verified-receipt`` are
+sent anonymously.
+
+The equivalent library option is ``Settings(trusted_token_max_age=SECONDS)``.
+
 Commands
 --------
 
@@ -307,3 +340,4 @@ See `Twine issue #338`_ for discussion and background.
    https://packaging.python.org/guides/migrating-to-pypi-org/#registering-package-names-metadata
 .. _`issue #1627 on Warehouse`: https://github.com/pypi/warehouse/issues/1627
 .. _`Twine issue #338`: https://github.com/pypa/twine/issues/338
+.. _`Trusted Publishing`: https://docs.pypi.org/trusted-publishers/
