@@ -1,0 +1,13 @@
+Add ``twine upload --stable-input`` (and ``Settings(stable_input=True)``) for
+directories shared by a build task and the uploader. Every package is
+preflighted -- metadata and SHA-256 from one archive handle -- before the
+first POST, and the upload streams the pinned inode so the metadata,
+digests, filename, bytes, and progress length cannot be mixed with an
+atomically replaced same-named file. A replaced or deleted archive that can
+no longer be matched raises ``InvalidDistribution`` (CLI exit status 1) before
+that package and later packages are sent; 5xx retries keep using the first
+sent bytes. The mode accepts only ``.whl``, ``.tar.gz``, and ``.zip`` files and
+rejects signature/attestation files and ``--sign``, ``--attestations``, and
+``--verified-receipt`` with ``InvalidConfiguration`` (CLI exit status 1).
+Archives are streamed with at most eight open handles and are never fully
+buffered or copied.

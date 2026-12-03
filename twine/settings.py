@@ -62,6 +62,7 @@ class Settings:
         repository_url: Optional[str] = None,
         verbose: bool = False,
         disable_progress_bar: bool = False,
+        stable_input: bool = False,
         **ignored_kwargs: Any,
     ) -> None:
         """Initialize our settings instance.
@@ -111,11 +112,19 @@ class Settings:
             Show verbose output.
         :param disable_progress_bar:
             Disable the progress bar.
+        :param stable_input:
+            Pin each distribution to the archive that was preflighted before
+            the first upload POST. This is intended for directories shared by
+            a build task and the uploader, where a same-named archive may be
+            atomically replaced while Twine is reading it. Only ``.whl``,
+            ``.tar.gz``, and ``.zip`` archives are accepted, and the mode is
+            incompatible with signing, attestations, and verified receipts.
         """
         self.config_file = config_file
         self.comment = comment
         self.verbose = verbose
         self.disable_progress_bar = disable_progress_bar
+        self.stable_input = stable_input
         self.skip_existing = skip_existing
         self.verified_receipt = verified_receipt
         self._handle_repository_options(
@@ -291,6 +300,18 @@ class Settings:
             required=False,
             action="store_true",
             help="Disable the progress bar.",
+        )
+        parser.add_argument(
+            "--stable-input",
+            action="store_true",
+            default=False,
+            help="Preflight every distribution before the first upload and pin "
+            "the metadata, digests, and bytes of each package to the same "
+            "archive handle. Use when a build step may atomically replace "
+            "same-named files in the shared directory while uploading. Only "
+            ".whl, .tar.gz, and .zip files are accepted; incompatible with "
+            "--sign, --attestations, --verified-receipt, and signature or "
+            "attestation files.",
         )
 
     @classmethod

@@ -18,7 +18,7 @@ import logging
 import os
 import re
 import subprocess
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, TypedDict
+from typing import IO, Any, Dict, List, NamedTuple, Optional, Tuple, TypedDict
 
 from packaging import metadata
 from packaging import version
@@ -184,6 +184,12 @@ class PackageFile:
         self.gpg_signature: Optional[Tuple[str, bytes]] = None
         self.attestations: Optional[List[Dict[Any, str]]] = None
 
+        # Used only by ``--stable-input`` (see :mod:`twine.stable`): the open
+        # handle to the exact archive inode that was preflighted. The ordinary
+        # upload path leaves this as ``None`` and opens ``self.filename`` per
+        # request attempt.
+        self.stable_handle: Optional[IO[bytes]] = None
+
         hasher = HashManager(filename)
         hasher.hash()
         hexdigest = hasher.hexdigest()
@@ -213,6 +219,13 @@ class PackageFile:
             )
 
         # Parse and validate metadata.
+        meta = cls.parse_metadata(data, filename)
+
+        return cls(filename, comment, meta, py_version, dtype)
+
+    @staticmethod
+    def parse_metadata(data: bytes, filename: str) -> metadata.RawMetadata:
+        """Parse and validate the raw metadata bytes of a distribution."""
         meta, unparsed = metadata.parse_email(data)
         if unparsed:
             raise exceptions.InvalidDistribution(
@@ -241,7 +254,46 @@ class PackageFile:
                 )
             )
 
-        return cls(filename, comment, meta, py_version, dtype)
+        return meta
+
+    @classmethod
+    def from_preflight(
+        cls,
+        filename: str,
+        comment: Optional[str],
+        meta: metadata.RawMetadata,
+        python_version: str,
+        filetype: str,
+        digests: "Hexdigest",
+    ) -> "PackageFile":
+        """Build a package from metadata and digests read off one archive.
+
+        This is used by ``--stable-input`` preflight, where the metadata bytes
+        and the SHA-256 (and other) digests are produced from the same open
+        archive handle. It deliberately does not reopen ``filename`` to hash
+        it, so a path replaced after preflight cannot change the recorded
+        identity of the package.
+        """
+        self = cls.__new__(cls)
+        self.filename = filename
+        self.basefilename = os.path.basename(filename)
+        self.comment = comment
+        self.metadata = meta
+        self.python_version = python_version
+        self.filetype = filetype
+        self.safe_name = _safe_name(meta["name"])
+        self.version = meta["version"]
+        self.signed_filename = self.filename + ".asc"
+        self.signed_basefilename = self.basefilename + ".asc"
+        self.gpg_signature = None
+        self.attestations = None
+        self.stable_handle = None
+
+        self.md5_digest = digests.md5
+        self.sha2_digest = digests.sha2
+        self.blake2_256_digest = digests.blake2
+
+        return self
 
     def metadata_dictionary(self) -> PackageMetadata:
         """Merge multiple sources of metadata into a single dictionary.
@@ -404,10 +456,21 @@ class HashManager:
     def hash(self) -> None:
         """Hash the file contents."""
         with open(self.filename, "rb") as fp:
-            for content in iter(lambda: fp.read(io.DEFAULT_BUFFER_SIZE), b""):
-                self._md5_update(content)
-                self._sha2_update(content)
-                self._blake_update(content)
+            self.hash_fileobj(fp)
+
+    def hash_fileobj(self, fp: IO[bytes]) -> Hexdigest:
+        """Hash an already-open binary stream, starting at its current start.
+
+        The stream is rewound first so callers can pass a handle that was
+        already used to read archive metadata; the metadata and digests then
+        describe the same open archive (same inode).
+        """
+        fp.seek(0)
+        for content in iter(lambda: fp.read(io.DEFAULT_BUFFER_SIZE), b""):
+            self._md5_update(content)
+            self._sha2_update(content)
+            self._blake_update(content)
+        return self.hexdigest()
 
     def hexdigest(self) -> Hexdigest:
         """Return the hexdigest for the file."""

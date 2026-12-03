@@ -117,11 +117,24 @@ class Repository:
         data_to_send = self._convert_metadata_to_list_of_tuples(metadata)
         data_to_send.append((":action", "file_upload"))
         data_to_send.append(("protocol_version", "1"))
-        with open(package.filename, "rb") as fp:
+
+        stable_handle = getattr(package, "stable_handle", None)
+        if stable_handle is not None:
+            # Stable-input mode: stream the exact archive handle pinned during
+            # preflight. Rewind before every attempt so a retried 5xx POST
+            # resends the same bytes even if the path was replaced or removed.
+            stable_handle.seek(0)
+            file_pointer = stable_handle
+            close_file = False
+        else:
+            file_pointer = open(package.filename, "rb")
+            close_file = True
+
+        try:
             data_to_send.append(
                 (
                     "content",
-                    (package.basefilename, fp, "application/octet-stream"),
+                    (package.basefilename, file_pointer, "application/octet-stream"),
                 )
             )
             encoder = requests_toolbelt.MultipartEncoder(data_to_send)
@@ -156,7 +169,13 @@ class Repository:
                     headers={"Content-Type": monitor.content_type},
                 )
 
-        return resp
+            return resp
+        finally:
+            if close_file:
+                # Bug 28. Try to silence a ResourceWarning by releasing the
+                # file handle. A stable-input handle is owned by the upload
+                # command and stays open across retries.
+                file_pointer.close()
 
     def upload(
         self,

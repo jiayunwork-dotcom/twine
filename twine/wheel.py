@@ -14,7 +14,7 @@
 import os
 import re
 import zipfile
-from typing import List
+from typing import IO, List, Optional
 
 from twine import distribution
 from twine import exceptions
@@ -52,17 +52,22 @@ class Wheel(distribution.Distribution):
         if not os.path.exists(fqn):
             raise exceptions.InvalidDistribution("No such file: %s" % fqn)
 
-        if fqn.endswith(".whl"):
-            archive = zipfile.ZipFile(fqn)
-            names = archive.namelist()
-
-            def read_file(name: str) -> bytes:
-                return archive.read(name)
-
-        else:
+        if not fqn.endswith(".whl"):
             raise exceptions.InvalidDistribution(
                 "Not a known archive format for file: %s" % fqn
             )
+
+        with open(fqn, "rb") as fp:
+            return self.read_from(fp, fqn)
+
+    def read_from(self, fp: IO[bytes], fqn: Optional[str] = None) -> bytes:
+        """Read the METADATA member from an already-open wheel file handle."""
+        fqn = fqn or self.filename
+        archive = zipfile.ZipFile(fp)
+        names = archive.namelist()
+
+        def read_file(name: str) -> bytes:
+            return archive.read(name)
 
         searched_files: List[str] = []
         try:

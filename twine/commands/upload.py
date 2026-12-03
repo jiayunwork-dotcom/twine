@@ -27,6 +27,7 @@ from twine import package as package_file
 from twine import receipt
 from twine import repository as repository_module
 from twine import settings
+from twine import stable
 from twine import utils
 
 logger = logging.getLogger(__name__)
@@ -222,6 +223,147 @@ def _upload_with_receipt(
     return uploaded_packages
 
 
+def _validate_stable_input(
+    upload_settings: settings.Settings, dists: List[str]
+) -> List[str]:
+    """Validate the options and inputs of a ``--stable-input`` upload.
+
+    Stable-input mode only sends plain wheel, ``.tar.gz``, and ``.zip``
+    archives that were preflighted from a pinned handle. Signing,
+    attestations, verified receipts, and attached signature/attestation
+    files all change or augment the archive in ways the pinning guarantees
+    cannot cover, so they are configuration errors.
+
+    :raises twine.exceptions.InvalidConfiguration:
+        An incompatible option or input was supplied.
+    """
+    incompatible_options: List[str] = []
+    if upload_settings.sign:
+        incompatible_options.append("--sign")
+    if upload_settings.attestations:
+        incompatible_options.append("--attestations")
+    if upload_settings.verified_receipt is not None:
+        incompatible_options.append("--verified-receipt")
+    if incompatible_options:
+        raise exceptions.InvalidConfiguration(
+            "--stable-input cannot be combined with "
+            + ", ".join(incompatible_options)
+            + "; it only uploads plain .whl, .tar.gz, and .zip archives"
+        )
+
+    resolved_dists = commands._find_dists(dists)
+    uploads, signatures, attestations_by_dist = commands._split_inputs(resolved_dists)
+
+    attached_files: List[str] = []
+    if signatures:
+        attached_files.extend(sorted(signatures.values()))
+    for attestation_paths in attestations_by_dist.values():
+        attached_files.extend(sorted(attestation_paths))
+    if attached_files:
+        raise exceptions.InvalidConfiguration(
+            "--stable-input does not accept GPG signature (.asc) or "
+            "attestation files: " + ", ".join(attached_files)
+        )
+
+    unsupported = [
+        filename
+        for filename in uploads
+        if not filename.endswith(stable.STABLE_EXTENSIONS)
+    ]
+    if unsupported:
+        raise exceptions.InvalidConfiguration(
+            "--stable-input only accepts wheel (.whl), source tarballs "
+            "(.tar.gz), and zip archives (.zip); unsupported input: "
+            + ", ".join(os.path.basename(filename) for filename in unsupported)
+        )
+
+    return uploads
+
+
+def _upload_stable(
+    upload_settings: settings.Settings,
+    dists: List[str],
+    repository_url: str,
+) -> None:
+    """Upload in stable-input mode.
+
+    Every package is preflighted (metadata and SHA-256 from one archive
+    handle) before the first POST. Packages are then sent in order using the
+    pinned inode handle; a package whose archive no longer matches its
+    preflight identity aborts the batch before that package and any later
+    package are sent, while already uploaded packages remain published.
+    """
+    uploads = _validate_stable_input(upload_settings, dists)
+
+    print(f"Uploading distributions to {utils.sanitize_url(repository_url)}")
+
+    # Preflight the whole batch before any upload POST is issued.
+    stable_packages = [
+        stable.preflight(filename, upload_settings.comment) for filename in uploads
+    ]
+
+    repository = upload_settings.create_repository()
+    uploaded_packages: List[package_file.PackageFile] = []
+
+    try:
+        for stable_package in stable_packages:
+            package = stable_package.package
+            skip_message = (
+                f"Skipping {package.basefilename} because it appears to "
+                "already exist"
+            )
+
+            # The skip_existing check needs to be first to avoid generating
+            # extra HTTP requests against a hardcoded URL for no reason. It
+            # does not need the pinned archive handle.
+            if upload_settings.skip_existing and repository.package_is_uploaded(
+                package
+            ):
+                logger.warning(skip_message)
+                continue
+
+            # Open the send-time handle and verify the path still resolves to
+            # the preflighted inode. Raises InvalidDistribution if the archive
+            # was replaced or deleted after preflight; no POST is sent for it.
+            package = stable_package.acquire()
+            try:
+                resp = repository.upload(package)
+                logger.info(
+                    f"Response from {resp.url}:\n{resp.status_code} {resp.reason}"
+                )
+                if resp.text:
+                    logger.info(resp.text)
+
+                # Bug 92. If we get a redirect we should abort because
+                # something seems funky.
+                if resp.is_redirect:
+                    raise exceptions.RedirectDetected.from_args(
+                        utils.sanitize_url(repository_url),
+                        utils.sanitize_url(resp.headers["location"]),
+                    )
+
+                if skip_upload(resp, upload_settings.skip_existing, package):
+                    logger.warning(skip_message)
+                    continue
+
+                utils.check_status_code(resp, upload_settings.verbose)
+
+                uploaded_packages.append(package)
+            finally:
+                # Close the pinned handle after this package's upload, including
+                # the 5xx retries performed inside repository.upload, finishes.
+                stable_package.release()
+    finally:
+        # Bug 28. Try to silence a ResourceWarning by clearing the pool.
+        repository.close()
+
+    release_urls = repository.release_urls(uploaded_packages)
+    if release_urls:
+        print("\n[green]View at:")
+        for url in release_urls:
+            print(url)
+
+
 def upload(upload_settings: settings.Settings, dists: List[str]) -> None:
     """Upload one or more distributions to a repository, and display the progress.
 
@@ -246,6 +388,9 @@ def upload(upload_settings: settings.Settings, dists: List[str]) -> None:
     """
     upload_settings.check_repository_url()
     repository_url = cast(str, upload_settings.repository_config["repository"])
+
+    if upload_settings.stable_input:
+        return _upload_stable(upload_settings, dists, repository_url)
 
     # Attestations are only supported on PyPI and TestPyPI at the moment.
     # We warn instead of failing to allow twine to be used in local testing

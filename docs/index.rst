@@ -159,6 +159,71 @@ most one process. It is only supported with the default PyPI repository and
 cannot be combined with ``--skip-existing``, ``--sign``, ``--attestations``, or
 signature/attestation attachments.
 
+Stable Input for Shared Build and Upload Directories
+-----------------------------------------------------
+
+When a build step and ``twine upload`` share a directory -- for example a CI
+job that rebuilds ``dist/`` while an upload is reading it -- the build may
+atomically replace a distribution with the same name (via ``os.replace`` or an
+equivalent rename). The ordinary upload path reads the package metadata and
+SHA-256 digest before the POST and streams the archive path while sending it,
+so a replacement in between can make the form carry metadata and a digest for
+one archive together with the bytes of another.
+
+Pass ``--stable-input`` to pin every package in the batch to the exact archive
+that was preflighted:
+
+.. code-block:: bash
+
+   twine upload --stable-input dist/example-1.0-py3-none-any.whl \
+       dist/example-1.0.tar.gz
+
+Before the first upload POST, every package is preflighted from a single open
+archive handle, so the metadata and the computed SHA-256 (and the other
+digests) always describe the same archive. The archive's device, inode, and
+size are recorded as its identity. The POST then sends the preflighted
+filename, metadata fields, digest fields, archive bytes, and progress total
+length -- all consistent with the preflighted package. Archives are streamed in
+fixed-size chunks; they are never read entirely into memory or copied to
+another file. Preflight and sending each process one archive at a time, so a
+batch larger than eight packages never has more than eight archive file
+handles open simultaneously (in practice only one or two).
+
+If a same-named path is replaced or deleted after preflight and the matching
+archive can no longer be obtained before its POST, the command exits with
+status code ``1`` and the library call raises
+``twine.exceptions.InvalidDistribution``. That package and every package after
+it send no upload POST; packages already uploaded earlier in the batch remain
+published. Once a package has started sending, retryable ``5xx`` responses are
+retried under the usual rules and every retry streams the original
+preflighted bytes from the pinned handle, even if the original path has since
+been replaced or removed.
+
+Stable-input mode accepts only ``.whl``, ``.tar.gz``, and ``.zip`` archives.
+Including ``.asc`` signature files or ``*.attestation`` files, or passing
+``--sign``, ``--attestations``, or ``--verified-receipt`` together with
+``--stable-input``, is a configuration error: the command exits with status
+code ``1`` and the library call raises
+``twine.exceptions.InvalidConfiguration``. The option is opt-in; without it
+Twine keeps its original behavior.
+
+The same mode is available to library callers by constructing
+``twine.settings.Settings`` with ``stable_input=True`` and calling
+``twine.commands.upload.upload``:
+
+.. code-block:: python
+
+   from twine.settings import Settings
+   from twine.commands.upload import upload
+
+   upload(
+       Settings(stable_input=True),
+       [
+           "dist/example-1.0-py3-none-any.whl",
+           "dist/example-1.0.tar.gz",
+       ],
+   )
+
 Commands
 --------
 

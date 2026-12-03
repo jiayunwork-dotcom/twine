@@ -2,6 +2,7 @@ import os
 import tarfile
 import zipfile
 from contextlib import suppress
+from typing import IO
 
 from twine import distribution
 from twine import exceptions
@@ -35,7 +36,12 @@ class SDist(distribution.Distribution):
 class TarGzSDist(SDist):
 
     def read(self) -> bytes:
-        with tarfile.open(self.filename, "r:gz") as sdist:
+        with open(self.filename, "rb") as fp:
+            return self.read_from(fp)
+
+    def read_from(self, fp: IO[bytes]) -> bytes:
+        """Read PKG-INFO from an already-open ``.tar.gz`` handle."""
+        with tarfile.open(fileobj=fp, mode="r:gz") as sdist:
             # The sdist must contain a single top-level direcotry...
             root = os.path.commonpath(sdist.getnames())
             if root in {".", "/", ""}:
@@ -64,7 +70,12 @@ class TarGzSDist(SDist):
 class ZipSDist(SDist):
 
     def read(self) -> bytes:
-        with zipfile.ZipFile(self.filename) as sdist:
+        with open(self.filename, "rb") as fp:
+            return self.read_from(fp)
+
+    def read_from(self, fp: IO[bytes]) -> bytes:
+        """Read PKG-INFO from an already-open ``.zip`` handle."""
+        with zipfile.ZipFile(fp) as sdist:
             # The sdist must contain a single top-level direcotry...
             root = os.path.commonpath(sdist.namelist())
             if root in {".", "/", ""}:
